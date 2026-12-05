@@ -1386,12 +1386,12 @@ class _AgentPageState extends ConsumerState<AgentPage> {
 }
 
 class _AgentMessage {
-  const _AgentMessage(this.text, this.kind, {this.autoApproved = false});
+  const _AgentMessage(this.text, this.kind) : autoApproved = false;
   const _AgentMessage.user(String text) : this(text, _MessageKind.user);
   const _AgentMessage.assistant(String text)
     : this(text, _MessageKind.assistant);
-  const _AgentMessage.tool(String text, {bool autoApproved = false})
-    : this(text, _MessageKind.tool, autoApproved: autoApproved);
+  const _AgentMessage.tool(this.text, {this.autoApproved = false})
+    : kind = _MessageKind.tool;
   final String text;
   final _MessageKind kind;
   final bool autoApproved;
