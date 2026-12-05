@@ -290,22 +290,20 @@ void main() {
       final sseResponse = await sseRequest.close();
       expect(sseResponse.statusCode, 200);
       expect(sseResponse.headers.value('Mcp-Session-Id'), isNotNull);
+      expect(sseResponse.headers.value('Access-Control-Allow-Origin'), isNull);
       final reader = _SseReader(
         sseResponse.transform(utf8.decoder).transform(const LineSplitter()),
       );
 
-      // The legacy handshake announces the message endpoint with a session id.
+      // The legacy handshake announces the message endpoint with sessionId and token.
       final endpoint = await reader.nextData();
       expect(endpoint, startsWith('/message?sessionId='));
-      final sessionId = endpoint!.split('sessionId=').last;
-      expect(sessionId, isNotEmpty);
+      final endpointUri = Uri.parse('http://127.0.0.1:${server.boundPort}$endpoint');
+      expect(endpointUri.queryParameters['sessionId'], isNotEmpty);
+      expect(endpointUri.queryParameters['token'], isNotEmpty);
 
       Future<Map<String, dynamic>> post(Object message) async {
-        final request = await http.postUrl(
-          Uri.parse(
-            'http://127.0.0.1:${server.boundPort}/message?sessionId=$sessionId',
-          ),
-        );
+        final request = await http.postUrl(endpointUri);
         request.headers.contentType = ContentType.json;
         request.write(jsonEncode(message));
         final response = await request.close();
@@ -333,14 +331,109 @@ void main() {
       expect(listed.single['name'], 'echo');
     });
 
-    test('POST /message without a session answers 404', () async {
+    test('POST /message without a session answers 404 even when active session exists', () async {
+      final sseRequest = await http.getUrl(
+        Uri.parse('http://127.0.0.1:${server.boundPort}/sse'),
+      );
+      final sseResponse = await sseRequest.close();
+      expect(sseResponse.statusCode, 200);
+
       final request = await http.postUrl(
         Uri.parse('http://127.0.0.1:${server.boundPort}/message'),
       );
+      request.headers.contentType = ContentType.json;
       request.write('{}');
       final response = await request.close();
       expect(response.statusCode, 404);
       await response.drain<void>();
+    });
+
+    test('rejects requests carrying an Origin header with 403', () async {
+      for (final path in ['/sse', '/message', '/']) {
+        final uri = Uri.parse('http://127.0.0.1:${server.boundPort}$path');
+        final request = path == '/message'
+            ? await http.postUrl(uri)
+            : await http.getUrl(uri);
+        request.headers.set('Origin', 'https://evil.example');
+        if (path == '/message') {
+          request.headers.contentType = ContentType.json;
+          request.write('{}');
+        }
+        final response = await request.close();
+        expect(response.statusCode, 403);
+        await response.drain<void>();
+      }
+    });
+
+    test('rejects requests with a non-loopback Host header with 403', () async {
+      final request = await http.getUrl(
+        Uri.parse('http://127.0.0.1:${server.boundPort}/'),
+      );
+      request.headers.set(HttpHeaders.hostHeader, 'evil.example:8746');
+      final response = await request.close();
+      expect(response.statusCode, 403);
+      await response.drain<void>();
+    });
+
+    test('rejects POST /message with wrong or missing token with 401', () async {
+      final sseRequest = await http.getUrl(
+        Uri.parse('http://127.0.0.1:${server.boundPort}/sse'),
+      );
+      final sseResponse = await sseRequest.close();
+      final reader = _SseReader(
+        sseResponse.transform(utf8.decoder).transform(const LineSplitter()),
+      );
+      final endpoint = await reader.nextData();
+      final sessionId = Uri.parse(
+        'http://127.0.0.1${endpoint!}',
+      ).queryParameters['sessionId']!;
+
+      final missingTokenReq = await http.postUrl(
+        Uri.parse(
+          'http://127.0.0.1:${server.boundPort}/message?sessionId=$sessionId',
+        ),
+      );
+      missingTokenReq.headers.contentType = ContentType.json;
+      missingTokenReq.write('{}');
+      final missingRes = await missingTokenReq.close();
+      expect(missingRes.statusCode, 401);
+      await missingRes.drain<void>();
+
+      final wrongTokenReq = await http.postUrl(
+        Uri.parse(
+          'http://127.0.0.1:${server.boundPort}/message?sessionId=$sessionId&token=wrong',
+        ),
+      );
+      wrongTokenReq.headers.contentType = ContentType.json;
+      wrongTokenReq.write('{}');
+      final wrongRes = await wrongTokenReq.close();
+      expect(wrongRes.statusCode, 401);
+      await wrongRes.drain<void>();
+    });
+
+    test('rejects POST /message with non-JSON Content-Type with 415', () async {
+      final sseRequest = await http.getUrl(
+        Uri.parse('http://127.0.0.1:${server.boundPort}/sse'),
+      );
+      final sseResponse = await sseRequest.close();
+      final reader = _SseReader(
+        sseResponse.transform(utf8.decoder).transform(const LineSplitter()),
+      );
+      final endpoint = await reader.nextData();
+      final endpointUri = Uri.parse('http://127.0.0.1:${server.boundPort}$endpoint');
+
+      final textReq = await http.postUrl(endpointUri);
+      textReq.headers.contentType = ContentType.text;
+      textReq.write('{}');
+      final textRes = await textReq.close();
+      expect(textRes.statusCode, 415);
+      await textRes.drain<void>();
+
+      final noTypeReq = await http.postUrl(endpointUri);
+      noTypeReq.write('{}');
+      final noTypeRes = await noTypeReq.close();
+      expect(noTypeRes.statusCode, 415);
+      await noTypeRes.drain<void>();
     });
   });
 }

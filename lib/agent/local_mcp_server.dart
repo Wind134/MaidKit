@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:dart_openai/dart_openai.dart';
 import 'package:dartssh2/dartssh2.dart';
@@ -67,6 +68,9 @@ class LocalMcpServerPreferences {
   /// Port picked to avoid common dev-server ranges.
   static const int defaultPort = 8746;
 
+  static int _randomUnprivilegedPort() =>
+      49152 + Random.secure().nextInt(65535 - 49152 + 1);
+
   final SharedPreferencesAsync _preferences;
   final bool enabled;
   final int port;
@@ -76,7 +80,9 @@ class LocalMcpServerPreferences {
   }) async {
     final store = preferences ?? SharedPreferencesAsync();
     final enabled = await store.getBool(_enabledKey) ?? false;
-    final port = await store.getInt(_portKey) ?? defaultPort;
+    final savedPort = await store.getInt(_portKey);
+    final port =
+        savedPort ?? (enabled ? defaultPort : _randomUnprivilegedPort());
     return LocalMcpServerPreferences(store, enabled, port);
   }
 
@@ -231,7 +237,6 @@ class LocalMcpServer {
   final int port;
 
   final _sessions = <String, _LocalMcpSession>{};
-  String? _latestSessionId;
   HttpServer? _server;
 
   bool get isRunning => _server != null;
@@ -252,7 +257,6 @@ class LocalMcpServer {
   Future<void> stop() async {
     final sessions = _sessions.values.toList();
     _sessions.clear();
-    _latestSessionId = null;
     for (final session in sessions) {
       await session.close();
     }
@@ -262,6 +266,7 @@ class LocalMcpServer {
   }
 
   void _handleRequest(HttpRequest request) {
+    if (!_validateLocalRequest(request)) return;
     final path = request.uri.path;
     if (request.method == 'GET' && path == '/sse') {
       _handleSse(request);
@@ -279,12 +284,55 @@ class LocalMcpServer {
     unawaited(request.response.close());
   }
 
+  bool _validateLocalRequest(HttpRequest request) {
+    // Reject browser requests (which always send Origin) and non-loopback Host
+    // headers (DNS rebinding).
+    final origin = request.headers.value('origin');
+    if (origin != null && origin.trim().isNotEmpty) {
+      request.response.statusCode = HttpStatus.forbidden;
+      unawaited(request.response.close());
+      return false;
+    }
+    final host = request.headers.value(HttpHeaders.hostHeader);
+    if (host != null && host.trim().isNotEmpty && !_isLoopbackHost(host)) {
+      request.response.statusCode = HttpStatus.forbidden;
+      unawaited(request.response.close());
+      return false;
+    }
+    return true;
+  }
+
+  static bool _isLoopbackHost(String rawHost) {
+    final trimmed = rawHost.trim().toLowerCase();
+    if (trimmed.isEmpty) return false;
+    final String host;
+    if (trimmed.startsWith('[')) {
+      final close = trimmed.indexOf(']');
+      if (close < 0) return false;
+      host = trimmed.substring(1, close);
+      final rest = trimmed.substring(close + 1);
+      if (rest.isNotEmpty &&
+          (!rest.startsWith(':') || int.tryParse(rest.substring(1)) == null)) {
+        return false;
+      }
+      return host == '::1';
+    }
+    final colon = trimmed.indexOf(':');
+    if (colon >= 0) {
+      if (trimmed.indexOf(':', colon + 1) >= 0) return false;
+      if (int.tryParse(trimmed.substring(colon + 1)) == null) return false;
+      host = trimmed.substring(0, colon);
+    } else {
+      host = trimmed;
+    }
+    return host == '127.0.0.1' || host == 'localhost';
+  }
+
   void _handleSse(HttpRequest request) {
     // Each session gets its own protocol handler so the caller identity from
     // its `initialize` handshake never mixes with another client's.
     final session = _LocalMcpSession(LocalMcpProtocolHandler(executor));
     _sessions[session.id] = session;
-    _latestSessionId = session.id;
     final response = request.response;
     response
       ..statusCode = HttpStatus.ok
@@ -295,12 +343,11 @@ class LocalMcpServer {
       ..headers.set('Content-Type', 'text/event-stream')
       ..headers.set('Cache-Control', 'no-cache')
       ..headers.set('Connection', 'keep-alive')
-      ..headers.set('Access-Control-Allow-Origin', '*')
       ..headers.set('Mcp-Session-Id', session.id);
-    // Legacy SSE handshake: announce the message endpoint, then stream
-    // replies as `message` events.
+    // Legacy SSE handshake: announce the message endpoint with session token,
+    // then stream replies as `message` events.
     response.write(
-      'event: endpoint\ndata: /message?sessionId=${session.id}\n\n',
+      'event: endpoint\ndata: /message?sessionId=${session.id}&token=${session.token}\n\n',
     );
     session.outgoing.listen((payload) {
       response.write('event: message\ndata: $payload\n\n');
@@ -309,10 +356,7 @@ class LocalMcpServer {
     unawaited(
       response.done
           .then((_) {
-            if (_sessions.remove(session.id) != null &&
-                session.id == _latestSessionId) {
-              _latestSessionId = null;
-            }
+            _sessions.remove(session.id);
             unawaited(session.close());
           })
           .catchError((_) {}),
@@ -323,6 +367,17 @@ class LocalMcpServer {
     final session = _sessionFor(request);
     if (session == null) {
       request.response.statusCode = HttpStatus.notFound;
+      await request.response.close();
+      return;
+    }
+    if (!_hasValidToken(request, session)) {
+      request.response.statusCode = HttpStatus.unauthorized;
+      await request.response.close();
+      return;
+    }
+    final mime = request.headers.contentType?.mimeType.toLowerCase();
+    if (mime != 'application/json') {
+      request.response.statusCode = HttpStatus.unsupportedMediaType;
       await request.response.close();
       return;
     }
@@ -365,21 +420,54 @@ class LocalMcpServer {
   _LocalMcpSession? _sessionFor(HttpRequest request) {
     final header = request.headers.value('Mcp-Session-Id');
     final query = request.uri.queryParameters['sessionId'];
-    final id = header ?? query ?? _latestSessionId;
-    if (id == null) return null;
+    final id = header ?? query;
+    if (id == null || id.isEmpty) return null;
     return _sessions[id];
+  }
+
+  static bool _hasValidToken(HttpRequest request, _LocalMcpSession session) {
+    String? candidate = request.uri.queryParameters['token'];
+    if (candidate == null || candidate.isEmpty) {
+      final auth = request.headers.value(HttpHeaders.authorizationHeader);
+      if (auth != null && auth.length > 7) {
+        final prefix = auth.substring(0, 7).toLowerCase();
+        if (prefix == 'bearer ') {
+          candidate = auth.substring(7).trim();
+        }
+      }
+    }
+    if (candidate == null || candidate.isEmpty) return false;
+    return _constantTimeEquals(candidate, session.token);
+  }
+
+  static bool _constantTimeEquals(String a, String b) {
+    final ab = utf8.encode(a);
+    final bb = utf8.encode(b);
+    if (ab.length != bb.length) return false;
+    var diff = 0;
+    for (var i = 0; i < ab.length; i++) {
+      diff |= ab[i] ^ bb[i];
+    }
+    return diff == 0;
   }
 }
 
 class _LocalMcpSession {
-  _LocalMcpSession(this._handler) : id = _newSessionId();
+  _LocalMcpSession(this._handler)
+    : id = 'maidkit-${_randomHex(16)}',
+      token = _randomHex(32);
 
-  static String _newSessionId() {
-    final random = DateTime.now().microsecondsSinceEpoch.toRadixString(36);
-    return 'maidkit-$random';
+  static String _randomHex(int byteCount) {
+    final rng = Random.secure();
+    final buffer = StringBuffer();
+    for (var i = 0; i < byteCount; i++) {
+      buffer.write(rng.nextInt(256).toRadixString(16).padLeft(2, '0'));
+    }
+    return buffer.toString();
   }
 
   final String id;
+  final String token;
   final LocalMcpProtocolHandler _handler;
   final _outgoing = StreamController<String>();
   Future<void> _tail = Future.value();
@@ -658,6 +746,7 @@ class LocalMcpToolExecutor implements LocalMcpToolInvoker {
     final String text;
     switch (name) {
       case 'list_servers':
+        await _approveReadOnly(name, arguments, callerLabel: callerLabel);
         text = jsonEncode(await _listServers());
       case 'run_command':
         text = await _runRemoteAction(
@@ -688,17 +777,23 @@ class LocalMcpToolExecutor implements LocalMcpToolInvoker {
           callerLabel: callerLabel,
         );
       case 'list_snippets':
+        await _approveReadOnly(name, arguments, callerLabel: callerLabel);
         text = jsonEncode(await _listSnippets());
       case 'get_snippet':
-        text = await _getSnippet(arguments);
+        final snippetId = _int(arguments, 'snippet_id');
+        await _approveReadOnly(name, arguments, callerLabel: callerLabel);
+        text = await _getSnippet(snippetId);
       case 'create_snippet':
         text = await _createSnippet(arguments, callerLabel: callerLabel);
       case 'run_snippet':
         text = await _runSnippet(arguments, callerLabel: callerLabel);
       case 'list_skills':
+        await _approveReadOnly(name, arguments, callerLabel: callerLabel);
         text = jsonEncode(await _listSkills());
       case 'get_skill':
-        text = await _getSkill(arguments);
+        final skillId = _int(arguments, 'skill_id');
+        await _approveReadOnly(name, arguments, callerLabel: callerLabel);
+        text = await _getSkill(skillId);
       case 'get_review_mode':
         text = jsonEncode({'mode': _currentReviewMode().wireName});
       case 'set_review_mode':
@@ -706,6 +801,7 @@ class LocalMcpToolExecutor implements LocalMcpToolInvoker {
       case 'github_list_runs':
       case 'github_get_run':
       case 'github_list_jobs':
+        await _approveReadOnly(name, arguments, callerLabel: callerLabel);
         text = jsonEncode(
           await GitHubMcpToolHandlers(ref).call(name, arguments),
         );
@@ -746,10 +842,10 @@ class LocalMcpToolExecutor implements LocalMcpToolInvoker {
     ];
   }
 
-  Future<String> _getSnippet(Map<String, dynamic> arguments) async {
+  Future<String> _getSnippet(int snippetId) async {
     final snippet = await ref
         .read(snippetRepositoryProvider)
-        .snippet(_int(arguments, 'snippet_id'));
+        .snippet(snippetId);
     if (snippet == null) throw ArgumentError('Unknown snippet_id.');
     return 'Snippet #${snippet.id}: ${snippet.name}\n\n${snippet.script}';
   }
@@ -813,10 +909,8 @@ class LocalMcpToolExecutor implements LocalMcpToolInvoker {
     ];
   }
 
-  Future<String> _getSkill(Map<String, dynamic> arguments) async {
-    final skill = await ref
-        .read(skillRepositoryProvider)
-        .skill(_int(arguments, 'skill_id'));
+  Future<String> _getSkill(int skillId) async {
+    final skill = await ref.read(skillRepositoryProvider).skill(skillId);
     if (skill == null) throw ArgumentError('Unknown skill_id.');
     return 'Skill "${skill.name}":\n\n${skill.content}';
   }
@@ -858,6 +952,21 @@ class LocalMcpToolExecutor implements LocalMcpToolInvoker {
     }
     await ref.read(mcpReviewModeProvider.notifier).setMode(mode);
     return 'Review mode set to ${mode.wireName}.';
+  }
+
+  Future<void> _approveReadOnly(
+    String toolName,
+    Map<String, dynamic> arguments, {
+    String? callerLabel,
+  }) async {
+    final proposal = _proposal(
+      AgentActionKind.mcpToolCall,
+      <String, dynamic>{...arguments, 'safe_to_run': true},
+      toolName,
+    );
+    if (!await _approve(proposal, callerLabel: callerLabel)) {
+      throw const McpActionDeclinedException();
+    }
   }
 
   /// Runs a proposal that targets a server. The approval check happens before
@@ -1273,16 +1382,16 @@ class LocalMcpServerNotifier extends AsyncNotifier<LocalMcpServerState> {
 
   Future<void> setEnabled(bool enabled) async {
     final current = state.value;
-    await LocalMcpServerPreferences.load().then(
-      (settings) => settings.saveEnabled(enabled),
-    );
+    final port = current?.port ?? LocalMcpServerPreferences.defaultPort;
+    final settings = await LocalMcpServerPreferences.load();
+    await settings.saveEnabled(enabled);
     if (!enabled) {
       await _server?.stop();
       state = AsyncData(
         (current ??
-                const LocalMcpServerState(
+                LocalMcpServerState(
                   enabled: false,
-                  port: LocalMcpServerPreferences.defaultPort,
+                  port: port,
                   status: LocalMcpServerStatus.stopped,
                 ))
             .copyWith(
@@ -1293,7 +1402,7 @@ class LocalMcpServerNotifier extends AsyncNotifier<LocalMcpServerState> {
       );
       return;
     }
-    final port = current?.port ?? LocalMcpServerPreferences.defaultPort;
+    await settings.savePort(port);
     // The port may have changed while disabled; bind what the state reports.
     await _server?.stop();
     _server = LocalMcpServer(executor: LocalMcpToolExecutor(ref), port: port);
